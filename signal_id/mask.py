@@ -9,6 +9,7 @@
 import time
 import copy
 import logging
+import warnings
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -17,8 +18,10 @@ from astropy import units as u
 from astropy.extern import six
 
 # radio tools
-from spectral_cube import SpectralCube, BooleanArrayMask
-from spectral_cube.masks import is_broadcastable_and_smaller
+from spectral_cube import SpectralCube
+from spectral_cube import BooleanArrayMask, LazyMask, CompositeMask
+from spectral_cube.masks import MaskBase, is_broadcastable_and_smaller
+from spectral_cube.wcs_utils import slice_wcs
 from radio_beam import Beam
 
 from .utils import get_pixel_scales, remove_small_objects
@@ -28,7 +31,7 @@ from .utils import get_pixel_scales, remove_small_objects
 # &%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%&%
 
 
-class RadioMask(object):
+class RadioMask(MaskBase):
     """
     Create and manipulate a binary mask for a spectral datacube. `RadioMask`
     understands and contains the associated metadata, leveraging the abilities
@@ -111,7 +114,8 @@ class RadioMask(object):
     # Construction
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-    def __init__(self, data, thresh=None, backup=True, *args):
+    def __init__(self, data, thresh=None, backup=True, struct=None,
+                 *args):
 
         if isinstance(data, SpectralCube):
                 self.from_spec_cube(data, thresh=thresh, *args)
@@ -129,6 +133,10 @@ class RadioMask(object):
         if thresh is not None:
             self._mask *= self.linked_data > thresh
 
+        self.struct = struct
+
+        self._get_shape()
+
         # Start log of method calls
         logging.basicConfig()
         self._log = logging.getLogger("method_calls")
@@ -141,13 +149,33 @@ class RadioMask(object):
         else:
             self.disable_backup()
 
+    def _validate_wcs(self, data, wcs):
+        pass
+
+    def _include(self, data=None, wcs=None, view=()):
+        self._validate_wcs(data, wcs)
+        return self._mask._include(data=data, wcs=wcs, view=view)
+
+    def __getitem__(self, view):
+        return self._mask._include(view=view)
+
+    def _iter_slices(self, axis):
+        """
+        Iterate over the cube one slice at a time,
+        replacing masked elements with fill
+        """
+        view = [slice(None)] * 3
+        for x in range(self.shape[axis]):
+            view[axis] = x
+            yield self._mask._include(view=view)
+
     def from_file(self, fname, thresh=None, format='fits'):
         cube = SpectralCube.read(fname, format=format)
         self.from_spec_cube(cube, thresh=None)
 
     def from_spec_cube(self, cube, thresh=None):
         self._linked_data = cube
-        self._mask = cube.mask.include()
+        self._mask = cube.mask
         self._wcs = cube.wcs
 
     def from_array(self, array, thresh=None, wcs=None):
@@ -160,20 +188,52 @@ class RadioMask(object):
         return self._linked_data
 
     @property
-    def mask(self):
-        return self._mask
-
-    @property
     def wcs(self):
         return self._wcs
 
     @property
     def shape(self):
-        return self._mask.shape
+        return self._shape
+
+    def _get_shape(self):
+        if isinstance(self._mask, LazyMask) or isinstance(self._mask, CompositeMask):
+            ax_shape = 0
+            view = [slice(None)] * 3
+            while True:
+                view[0] = ax_shape
+                try:
+                    arr = self.include(view=view)
+                except IndexError:
+                    break
+                if ax_shape == 0:
+                    shape = arr.shape
+                ax_shape += 1
+
+            self._shape = (ax_shape,) + shape
+
+        else:
+            self._shape = self._mask.shape
 
     @property
     def log(self):
         return self._log
+
+    @property
+    def struct(self):
+        return self._struct
+
+    @struct.setter
+    def struct(self, input_struct):
+        if input_struct is not None:
+            if not isinstance(input_struct, np.ndarray):
+                raise TypeError("input_struct must be a numpy array.")
+
+            if input_struct.ndim < 2 or input_struct.ndim > 3:
+                raise ValueError("struct must be 2- or 3-dimensional.")
+            elif input_struct.ndim == 2:
+                input_struct = input_struct[np.newaxis, :, :]
+
+        self._struct = input_struct
 
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
     # Output
@@ -201,14 +261,6 @@ class RadioMask(object):
         return SpectralCube(self._mask.astype(dtype),
                             wcs=self._wcs)
 
-    def to_mask(self):
-        return BooleanArrayMask(self._mask, self._wcs)
-
-    def to_invertedmask(self):
-        copy_mask = self.copy()
-        copy_mask.invert()
-        return BooleanArrayMask(self._mask, self._wcs)
-
     def write(self, fname, dtype=int):
         """
         Write to a file. Default to using ints.
@@ -224,29 +276,6 @@ class RadioMask(object):
         # So wasteful...
         cube = self.as_spec_cube(dtype=dtype)
         cube.write(fname)
-
-    def attach_to_cube(self, cube=None, empty=np.NaN):
-        """
-        Attach the mask to a cube.
-        """
-        if cube is None:
-            cube = self.linked_data
-
-        if isinstance(cube, SpectralCube):
-            mask = BooleanArrayMask(self._mask, self._wcs)
-            return cube.with_mask(mask)
-
-        if isinstance(cube, np.ndarray):
-            if cube.shape == self._mask.shape:
-                # Replace False with NaNs
-                cube = np.where(self._mask, cube, empty)
-            else:
-                raise ValueError("Mask is not the same shape as the cube.")
-
-        else:
-            raise TypeError("Cube insufficiently specified.")
-
-        return cube
 
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
     # Expose the mask in various ways
@@ -297,6 +326,8 @@ class RadioMask(object):
 
     def enable_backup(self):
         self.is_backup_enabled = True
+        if not hasattr(self, '_backup'):
+            self._backup = None
 
     def disable_backup(self):
         self.is_backup_enabled = False
@@ -307,7 +338,7 @@ class RadioMask(object):
         '''
         self._log.info(func.__name__)
         if self.is_backup_enabled:
-            self._backup = self._mask.copy()
+            self._backup = copy.deepcopy(self._mask)
 
     def undo(self):
         self._log.info("UNDO")
@@ -318,71 +349,119 @@ class RadioMask(object):
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
     # Operators
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-    # Union
-    def union(self, other):
-        self.log_and_backup(self.union)
-        if isinstance(other, RadioMask):
-            other = other.mask
+
+    def _precheck_operator(self, other, wcs=None):
+        if isinstance(other, np.ndarray):
+            if wcs is None:
+                raise TypeError("wcs object must be given when other is "
+                                "a numpy array.")
+            other = BooleanArrayMask(other, wcs)
         # Check if arrays are broadcastable
         if not is_broadcastable_and_smaller(self.shape, other.shape):
             raise ValueError("Mask shapes are not broadcastable.")
 
-        self._mask = np.logical_or(self._mask, other)
+        return other
+
+    # Union
+    def union(self, other, wcs=None):
+        self.log_and_backup(self.union)
+        self._precheck_operator(other, wcs=wcs)
+        self._mask = self._mask | other
 
     # Intersection
-    def intersection(self, other):
+    def intersection(self, other, wcs=None):
         self.log_and_backup(self.intersection)
-        if isinstance(other, RadioMask):
-            other = other.mask
-        # Check if arrays are broadcastable
-        if not is_broadcastable_and_smaller(self.shape, other.shape):
-            raise ValueError("Mask shapes are not broadcastable.")
-
-        self._mask = np.logical_and(self._mask, other)
+        self._precheck_operator(other, wcs=wcs)
+        self._mask = self._mask and other
 
     # Exclusive or
-    def xor(self, other):
+    def xor(self, other, wcs=None):
         self.log_and_backup(self.xor)
-        if isinstance(other, RadioMask):
-            other = other.mask
-        # Check if arrays are broadcastable
-        if not is_broadcastable_and_smaller(self.shape, other.shape):
-            raise ValueError("Mask shapes are not broadcastable.")
+        self._precheck_operator(other, wcs=wcs)
+        self._mask = self._mask ^ other
 
-        self._mask = np.logical_xor(self._mask, other)
+    # Inversion
+    def invert(self):
+        self.log_and_backup(self.invert)
+        self._mask = ~self._mask
 
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
     # Manipulation
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-    # Inversion
-    def invert(self, struct=None):
-        self.log_and_backup(self.invert)
-        self._mask = np.logical_not(self._mask)
+    def _check_use_struct(self, struct):
+        '''
+        Use global structure if another structure is not given.
+        Raise error when no global structure is defined.
+        '''
+
+        if struct is None:
+            if self.struct is None:
+                warnings.warn("There are no defined structure elements. "
+                              "The default square-connectivity element will "
+                              "be used.")
+            return self.struct
+        else:
+            return struct
+
+    def _apply_manipulation(self, function, struct, args=(), kwargs={},
+                            iteraxis=None):
+        '''
+        Function for general mask manipulations. Returns new mask
+        as a BooleanArrayMask.
+        '''
+
+        if iteraxis is not None:
+            struct = struct.squeeze()
+            kwargs['structure'] = struct
+
+            # Add the sliced dimension back in to restore cube shape
+            add_axis = [slice(None)] * 3
+            add_axis[iteraxis] = np.newaxis
+
+            for i, plane in enumerate(self._iter_slices(iteraxis)):
+
+                out_plane = function(plane, *args, **kwargs)
+
+                if i == 0:
+                    output = out_plane[add_axis]
+                else:
+                    output = np.append(output, out_plane[add_axis],
+                                       axis=iteraxis)
+
+        else:
+            kwargs['structure'] = struct
+            output = function(self._mask.include(), *args, **kwargs)
+
+        self._mask = BooleanArrayMask(output, self.wcs)
 
     # Dilation
-    def dilate(self, struct=None, iterations=1):
+    def dilate(self, struct=None, iterations=1, iteraxis=None):
+        struct = self._check_use_struct(struct)
         self.log_and_backup(self.dilate)
-        self._mask = nd.binary_dilation(self._mask, structure=struct,
-                                        iterations=iterations)
+        self._apply_manipulation(nd.binary_dilation, struct,
+                                 kwargs={'iterations': iterations})
 
     # Erosion
-    def erode(self, struct=None, iterations=1):
+    def erode(self, struct=None, iterations=1, iteraxis=None):
+        struct = self._check_use_struct(struct)
         self.log_and_backup(self.erode)
-        self._mask = nd.binary_erosion(self._mask, structure=struct,
-                                       iterations=iterations)
+        self._apply_manipulation(nd.binary_erosion, struct,
+                                 kwargs={'iterations': iterations})
 
     # Opening
-    def open(self, struct=None, iterations=1):
+    def open(self, struct=None, iterations=1, iteraxis=None):
+        struct = self._check_use_struct(struct)
         self.log_and_backup(self.open)
-        self._mask = nd.binary_opening(self._mask, structure=struct,
-                                       iterations=iterations)
+        self._apply_manipulation(nd.binary_opening, struct,
+                                 kwargs={'iterations': iterations})
 
     # Closing
-    def close(self, struct=None, iterations=1):
+    def close(self, struct=None, iterations=1, iteraxis=None):
+        struct = self._check_use_struct(struct)
         self.log_and_backup(self.close)
-        self._mask = nd.binary_closing(self._mask, structure=struct,
-                                       iterations=iterations)
+        self._apply_manipulation(nd.binary_closing, struct,
+                                 kwargs={'iterations': iterations})
 
     def remove_small_regions(self, area_threshold=None, beam=None,
                              verbose=False):
@@ -470,17 +549,22 @@ class RadioMask(object):
         if not isinstance(func_args, tuple):
             func_args = (func_args, )
 
-        nplanes = self.mask.shape[iteraxis]
-        plane_slice = [slice(None)] * self._wcs.naxis
-        # Now iterate through the planes
-        for plane in range(nplanes):
-            if verbose:
-                print("On plane "+str(plane)+" of "+str(nplanes))
-            plane_slice[iteraxis] = plane
-            self._mask[plane_slice] = \
-                func(self._mask[plane_slice], *func_args)
+        nplanes = self.shape[0]
+        add_axis = [slice(None)] * 3
+        add_axis[iteraxis] = np.newaxis
 
-        return self
+        # Now iterate through the planes
+        for i, plane in enumerate(self._iter_slices(iteraxis)):
+            if verbose:
+                print("On plane "+str(i)+" of "+str(nplanes))
+            output_plane = func(plane, *func_args)
+            if i == 0:
+                output = output_plane[add_axis]
+            else:
+                output = np.append(output, output_plane[add_axis],
+                                   axis=iteraxis)
+
+        self._mask = BooleanArrayMask(output, self.wcs)
 
     # Reject on volume (special case)
     def reject_on_volume(self, thresh=None, struct=None):
